@@ -37,6 +37,9 @@ type UserTxHistory = Array<{
   amount1: string;
   token0: string;
   token1: string;
+  blockNumber: number;
+  txIndex: number;
+  eventIndex: number;
 }>;
 
 type EkuboVaultFlow = {
@@ -45,12 +48,9 @@ type EkuboVaultFlow = {
   amount1: string;
   token0: string;
   token1: string;
-  txHash: string;
   block_number: number;
-  txIndex: number;
-  eventIndex: number;
-  timestamp: number;
-  liquidity_delta: string;
+  tx_index: number;
+  event_index: number;
 };
 
 type ContractFeeEarnings = {
@@ -159,6 +159,9 @@ const getUserTxHistory = async (
             token1
             amount0
             amount1
+            block_number
+            tx_index
+            event_index
           }
         }
       `,
@@ -174,6 +177,9 @@ const getUserTxHistory = async (
       amount1: tx.amount1,
       token0: tx.token0,
       token1: tx.token1,
+      blockNumber: Number(tx.block_number),
+      txIndex: Number(tx.tx_index),
+      eventIndex: Number(tx.event_index),
     }));
   } catch (error) {
     logErrorOnce('graphql:ekuboVaultFlows', 'GraphQL Error:', error);
@@ -204,6 +210,88 @@ const UserTxHistoryAtom = (strategyContracts: string[], owner: string) =>
       },
     };
   });
+
+// Vault share balances at past blocks never change, so cache them for the
+// lifetime of the page.
+const sharesAtBlockCache = new Map<string, Promise<bigint>>();
+
+function getSharesAtBlock(
+  vault: string,
+  owner: string,
+  blockNumber: number,
+): Promise<bigint> {
+  const key = `${vault}:${owner}:${blockNumber}`;
+  let cached = sharesAtBlockCache.get(key);
+  if (!cached) {
+    const provider = new RpcProvider({
+      nodeUrl: process.env.NEXT_PUBLIC_RPC_URL,
+    });
+    cached = provider
+      .callContract(
+        {
+          contractAddress: vault,
+          entrypoint: 'balance_of',
+          calldata: [owner],
+        },
+        blockNumber,
+      )
+      .then((res) => BigInt(res[0]) + (BigInt(res[1] ?? 0) << BigInt(128)));
+    cached.catch(() => sharesAtBlockCache.delete(key));
+    sharesAtBlockCache.set(key, cached);
+  }
+  return cached;
+}
+
+// Token amounts the user still has "at work" in a vault (average-cost basis).
+// A deposit adds its amounts; a withdrawal scales the basis down by the
+// fraction of vault shares it burned. Netting each token separately does not
+// work for concentrated liquidity: the token mix shifts with price, so a full
+// exit rarely returns the mix that was deposited.
+async function getDepositBasis(
+  vault: string,
+  owner: string,
+  transactions: UserTxHistory,
+  decimals: [number, number],
+): Promise<[number, number]> {
+  const flows = [...transactions].sort(
+    (a, b) =>
+      a.blockNumber - b.blockNumber ||
+      a.txIndex - b.txIndex ||
+      a.eventIndex - b.eventIndex,
+  );
+  let basis: [number, number] = [0, 0];
+  let lastWithdrawBlock = -1;
+  for (const flow of flows) {
+    const delta0 = Web3Number.fromWei(flow.amount0, decimals[0]).toNumber();
+    const delta1 = Web3Number.fromWei(flow.amount1, decimals[1]).toNumber();
+    if (flow.type === 'deposit') {
+      basis = [basis[0] + delta0, basis[1] + delta1];
+      continue;
+    }
+    // the share ratio already covers every withdrawal in the same block
+    if (flow.blockNumber === lastWithdrawBlock) continue;
+    lastWithdrawBlock = flow.blockNumber;
+    try {
+      const [before, after] = await Promise.all([
+        getSharesAtBlock(vault, owner, flow.blockNumber - 1),
+        getSharesAtBlock(vault, owner, flow.blockNumber),
+      ]);
+      const precision = BigInt(1e9);
+      const kept =
+        before > BigInt(0) && after < before
+          ? Number((after * precision) / before) / 1e9
+          : before > BigInt(0)
+            ? 1
+            : 0;
+      basis = [basis[0] * kept, basis[1] * kept];
+    } catch (error) {
+      // RPC unavailable: fall back to netting the withdrawn amounts
+      logErrorOnce('rpc:sharesAtBlock', 'Share history error:', error);
+      basis = [Math.max(0, basis[0] + delta0), Math.max(0, basis[1] + delta1)];
+    }
+  }
+  return basis;
+}
 
 export const UserDepsositsAtom = (
   strategyContracts: string[],
@@ -239,23 +327,11 @@ export const UserDepsositsAtom = (
               (token) => token.tokenName === tokens[index][1],
             );
             if (!token0 || !token1) return;
-            const deposits = transactions.reverse().reduce(
-              (acc, transaction) => {
-                const delta0 = Web3Number.fromWei(
-                  transaction.amount0,
-                  token0.decimals,
-                );
-                const delta1 = Web3Number.fromWei(
-                  transaction.amount1,
-                  token1.decimals,
-                );
-                const update = [
-                  Math.max(0, acc[0] + delta0.toNumber()),
-                  Math.max(0, acc[1] + delta1.toNumber()),
-                ];
-                return update;
-              },
-              [0, 0],
+            const deposits = await getDepositBasis(
+              strategyContract,
+              accountAddress,
+              transactions,
+              [token0.decimals, token1.decimals],
             );
 
             const deposit =

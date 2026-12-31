@@ -455,12 +455,21 @@ async function isTxAccepted(txHash: string) {
       continue;
     }
 
-    if (!txInfo.finality_status || txInfo.finality_status === 'RECEIVED') {
-      // do nothing
+    // RPC v0.9 reports CANDIDATE / PRE_CONFIRMED before a tx lands in a block;
+    // those are still in flight, not failures.
+    if (
+      !txInfo.finality_status ||
+      ['RECEIVED', 'CANDIDATE', 'PRE_CONFIRMED'].includes(
+        txInfo.finality_status,
+      )
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       continue;
     }
-    if (txInfo.finality_status === 'ACCEPTED_ON_L2') {
+    if (
+      txInfo.finality_status === 'ACCEPTED_ON_L2' ||
+      txInfo.finality_status === 'ACCEPTED_ON_L1'
+    ) {
       if (txInfo.execution_status === TransactionExecutionStatus.SUCCEEDED) {
         keepChecking = false;
         return true;

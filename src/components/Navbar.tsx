@@ -36,7 +36,7 @@ import {
   useStarkProfile,
 } from '@starknet-react/core';
 import mixpanel from 'mixpanel-browser';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { isMobile } from 'react-device-detect';
 import { constants } from 'starknet';
 import {
@@ -161,7 +161,7 @@ export default function Navbar(_props: NavbarProps) {
     address,
     useDefaultPfp: true,
   });
-  const { connect: connectSnReact } = useConnect();
+  const { connect: connectSnReact, connectors: snConnectors } = useConnect();
 
   const [, setLastWallet] = useAtom(lastWalletAtom);
 
@@ -202,12 +202,37 @@ export default function Navbar(_props: NavbarProps) {
     }
   }
 
+  // Silent reconnect on load. The wallet extension can inject after this
+  // component mounts, in which case a single attempt fails (and starknetkit's
+  // `neverAsk` connect then wipes the saved wallet). So retry for a few
+  // seconds, using the connector's own readiness check: it never opens a popup.
+  const addressRef = useRef(address);
+  addressRef.current = address;
   useEffect(() => {
-    const config = connectorConfig;
-    connectWallet({
-      ...config,
-      modalMode: 'neverAsk',
-    });
+    let cancelled = false;
+    (async () => {
+      const lastId =
+        localStorage.getItem('starknetLastConnectedWallet') ??
+        localStorage.getItem('lastUsedConnector');
+      if (!lastId) return;
+      const connector = snConnectors.find((c) => c.id === lastId);
+      if (!connector) return;
+      for (const delay of [0, 300, 700, 1500, 3000]) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (cancelled || addressRef.current) return;
+        try {
+          if (await connector.ready()) {
+            connectSnReact({ connector });
+            return;
+          }
+        } catch (error) {
+          // wallet not injected yet; try again
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {

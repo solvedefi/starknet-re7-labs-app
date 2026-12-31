@@ -256,7 +256,7 @@ function InternalDeposit(props: DepositProps) {
         : MyNumber.fromZero(),
       tokenAddr: props.strategy.settings.quoteToken.address.address,
     };
-  }, [props]);
+  }, [props, investedSummary, isDeposit]);
 
   // constructs tx calls
   const { calls } = useMemo(() => {

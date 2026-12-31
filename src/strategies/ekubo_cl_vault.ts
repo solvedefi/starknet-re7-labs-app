@@ -40,6 +40,7 @@ import {
 } from '@/utils';
 import { atomWithQuery } from 'jotai-tanstack-query';
 import { addressAtom } from '@/store/claims.atoms';
+import { uint256 } from 'starknet';
 
 export class EkuboClStrategy extends IStrategy<CLVaultStrategySettings> {
   clVault: EkuboCLVault;
@@ -224,8 +225,9 @@ export class EkuboClStrategy extends IStrategy<CLVaultStrategySettings> {
       amount2.isZero() ? MyNumber.fromOne().toString() : amount2.toString(),
       amount2.decimals,
     );
-    const calls = await this.clVault.withdrawCall(
-      {
+    const user = ContractAddr.from(address);
+    const [estimatedShares, shareBalance] = await Promise.all([
+      this.clVault.tokensToShares({
         token0: {
           tokenInfo: this.clVault.metadata.depositTokens[0],
           amount: amt,
@@ -234,10 +236,24 @@ export class EkuboClStrategy extends IStrategy<CLVaultStrategySettings> {
           tokenInfo: this.clVault.metadata.depositTokens[1],
           amount: amt2,
         },
-      },
-      ContractAddr.from(address),
-      ContractAddr.from(address),
-    );
+      }),
+      this.clVault.balanceOf(user),
+    ]);
+    // Token amounts -> shares is only an estimate (the second token amount is
+    // derived from the pool ratio), so it can land slightly above the user's
+    // share balance and revert with 'insufficient shares'. Redeem the exact
+    // balance for (near-)full withdrawals; this also avoids leaving dust.
+    const estimated = BigInt(estimatedShares.toWei());
+    const balance = BigInt(shareBalance.toWei());
+    const isFullWithdraw =
+      balance > BigInt(0) && estimated * BigInt(1000) >= balance * BigInt(999);
+    const shares = isFullWithdraw ? balance : estimated;
+    const calls = [
+      this.clVault.contract.populate('withdraw', [
+        uint256.bnToUint256(shares.toString()),
+        user.address,
+      ]),
+    ];
     return [
       {
         ...output,
